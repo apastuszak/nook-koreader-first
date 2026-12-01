@@ -52,6 +52,7 @@ check: check-launcher
 	$(LUACHECK) --no-color $(PLUGIN) plugin/tests koreader-config
 	luajit plugin/tests/run.lua
 	luajit plugin/tests/jni.lua
+	luajit koreader-config/tests/frontlight.lua
 	@# PowerShell variable names ignore case: $$fonts and $$Fonts are one variable. Fail on any
 	@# name spelled two ways in one script (comment lines skipped); it overwrote a path twice.
 	@for f in scripts/*.ps1; do \

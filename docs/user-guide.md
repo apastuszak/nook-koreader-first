@@ -144,6 +144,8 @@ KOReader has its own frontlight controls, with brightness and warmth sliders. Op
 - **Warmth**: the same for the colour of the light, from cool to warm.
 - **Min** and **Max** jump to either end.
 
+Holding the Nook's **Home** button also turns the light off and on. If you turned it off that way, raising the brightness in KOReader turns it back on.
+
 Without KOReader-first Nook's setup, KOReader only offers Android's small light dialog, shown here for comparison:
 
 ![Android's light dialog, which KOReader's controls replace](images/frontlight-android.png)

@@ -209,6 +209,10 @@ Two small KOReader files; the install script offers to set them up. KOReader rea
 - **`event_map.lua`** (in `koreader/settings/`): KOReader's custom key map. It makes the Nook's four **page buttons** turn pages: the upper buttons on both sides go forward, the lower ones back. Bluetooth page turners need no key map.
 - **`2-nook-frontlight-widget.lua`** (a patch in `koreader/patches/`): KOReader's own frontlight sliders (brightness and warmth, as on Kindle and Kobo) instead of Android's light dialog. It needs a KOReader nightly build and the "Modify system settings" permission for KOReader (see [Requirements](#requirements); the install script grants it).
 
+  The patch also fixes how KOReader drives the Nook's light:
+  - **All three models (GlowLight 4, 4e and 4 Plus):** raising the brightness in KOReader turns the light back on after holding Home turned it off, and holding Home again then brings it back at KOReader's level. Dragging the brightness slider responds faster, and the light ends where you lift your finger.
+  - **GlowLight 4 and 4e** (KOReader treats them like a Tolino reader): the brightness slider now covers the whole range (before, the top 60% did nothing), and the light comes back after the Nook wakes from sleep (before, it stayed off if brightness was set above about 40%).
+
 To remove them, delete `event_map.lua` from `koreader/settings/` and the patch from `koreader/patches/`, then restart KOReader.
 
 ### Reading fonts
