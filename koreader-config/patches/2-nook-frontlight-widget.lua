@@ -5,8 +5,9 @@
 --
 -- On the Nook GlowLight 4, 4e and 4 Plus it also fixes how KOReader drives the
 -- light (see the notes below): the brightness range and a slow per-step routine
--- (GlowLight 4 and 4e only), the Nook's hold-Home light switch, and too many
--- writes while dragging the brightness slider.
+-- (GlowLight 4 and 4e only), the Nook's own automatic warm light changing the
+-- warmth behind KOReader's back (GlowLight 4 and 4e only), the Nook's hold-Home
+-- light switch, and too many writes while dragging the brightness slider.
 --
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -75,6 +76,24 @@ about 30 ms per level on a GlowLight 4 Plus; a drag across the bar sent dozens
 in a row and the light and the bar lagged behind the finger. On the three
 models, while panning, the light is set at most every PAN_WRITE_INTERVAL_S,
 and the last position is always applied. Taps and buttons stay immediate.
+
+GlowLight 4 / 4e warmth. The Nook's own warm-light service
+(com.nook.partner/.service.GlowLightService) also sets the LED's colour, and
+KOReader's Tolino driver writes the LED directly behind its back. In the Nook's
+"Auto" mode the service changes the colour at its own sunrise and sunset times
+(04:11 and 14:13 on a GlowLight 4 in December), and, because those alarms
+cannot wake the Nook, at the first moment the Nook is awake afterwards: the warm
+light could turn off in the middle of a page while KOReader still showed its own
+warmth. In every mode the service also re-applies its own value on wake-up.
+So, while KOReader manages the warmth, the patch switches the Nook's warm light
+to Manual at start-up (the service's action_set_ctm_mode, extra_ctm_mode 0) and
+then keeps the Nook's manual value equal to KOReader's: about a second after
+KOReader's last warmth change it reads the LED's colour (0..10) and sends it to
+the service as action_set_color_temperature (0..100; the LED gets value / 10,
+rounded down). Both actions were checked over ADB on a GlowLight 4 on
+2026-12-23. The service is exported without a permission. The Nook's own
+screens then show Manual; switching them back to Auto lasts until KOReader
+next starts.
 --]]
 
 local ffi = require("ffi")
@@ -83,6 +102,10 @@ local GL4_MODELS = { bnrv1000 = true, bnrv1100 = true }               -- GlowLig
 local NOOK_MODELS = { bnrv1000 = true, bnrv1100 = true, bnrv1300 = true } -- and 4 Plus
 local PAN_WRITE_INTERVAL_S = 0.15
 local LED_MAX_FILE = "/sys/class/backlight/lm3630a_led/max_brightness"
+local LED_COLOR_FILE = "/sys/class/backlight/lm3630a_led/color"
+local WARMTH_SYNC_DELAY_S = 1
+local NOOK_LIGHT_PACKAGE = "com.nook.partner"
+local NOOK_LIGHT_SERVICE = "com.nook.partner.service.GlowLightService"
 
 local function readNumber(path)
     local file = io.open(path, "r")
@@ -214,6 +237,103 @@ local function followLightSwitch(android)
     end
 end
 
+-- Starts the Nook's warm-light service with an action and one int extra.
+-- Returns true if Android found the service; raises on any failure.
+local function sendToNookLight(env, context, action, extra, value)
+    local e = env[0]
+    local intent_class = checked(env, e.FindClass(env, "android/content/Intent"))
+    local intent_init = checked(env, e.GetMethodID(env, intent_class, "<init>", "(Ljava/lang/String;)V"))
+    local action_str = checked(env, e.NewStringUTF(env, action))
+    local intent = checked(env, e.NewObject(env, intent_class, intent_init, action_str))
+    e.DeleteLocalRef(env, action_str)
+
+    local name_class = checked(env, e.FindClass(env, "android/content/ComponentName"))
+    local name_init = checked(env, e.GetMethodID(env, name_class, "<init>",
+        "(Ljava/lang/String;Ljava/lang/String;)V"))
+    local package_str = checked(env, e.NewStringUTF(env, NOOK_LIGHT_PACKAGE))
+    local service = checked(env, e.NewStringUTF(env, NOOK_LIGHT_SERVICE))
+    local name = checked(env, e.NewObject(env, name_class, name_init, package_str, service))
+    e.DeleteLocalRef(env, package_str)
+    e.DeleteLocalRef(env, service)
+    e.DeleteLocalRef(env, name_class)
+
+    local set_component = checked(env, e.GetMethodID(env, intent_class, "setComponent",
+        "(Landroid/content/ComponentName;)Landroid/content/Intent;"))
+    e.DeleteLocalRef(env, checked(env, e.CallObjectMethod(env, intent, set_component, name)))
+    e.DeleteLocalRef(env, name)
+    local put_extra = checked(env, e.GetMethodID(env, intent_class, "putExtra",
+        "(Ljava/lang/String;I)Landroid/content/Intent;"))
+    local extra_str = checked(env, e.NewStringUTF(env, extra))
+    e.DeleteLocalRef(env, checked(env, e.CallObjectMethod(env, intent, put_extra, extra_str,
+        ffi.cast("int32_t", value))))
+    e.DeleteLocalRef(env, extra_str)
+    e.DeleteLocalRef(env, intent_class)
+
+    local context_class = checked(env, e.GetObjectClass(env, context))
+    local start = checked(env, e.GetMethodID(env, context_class, "startService",
+        "(Landroid/content/Intent;)Landroid/content/ComponentName;"))
+    e.DeleteLocalRef(env, context_class)
+    local started = checked(env, e.CallObjectMethod(env, context, start, intent))
+    e.DeleteLocalRef(env, intent)
+    if started == nil then return false end     -- a NULL jobject compares equal to nil
+    e.DeleteLocalRef(env, started)
+    return true
+end
+
+-- The Nook's value (0..100) for the LED's current colour (0..10), or nil.
+local function nookWarmthValue()
+    local raw = readNumber(LED_COLOR_FILE)
+    if not raw then return nil end
+    return math.max(0, math.min(10, math.floor(raw))) * 10
+end
+
+-- GlowLight 4 and 4e: the Nook's warm light set to Manual and kept at KOReader's warmth.
+local function followWarmth(android)
+    if type(android.isWarmthDevice) ~= "function" or not android.isWarmthDevice() then return end
+    if type(android.setScreenWarmth) ~= "function" then return end
+    -- Read KOReader's warmth before switching: the switch applies the Nook's
+    -- own Manual value to the LED.
+    local initial = nookWarmthValue()
+    if not initial then
+        logger.warn("nook-frontlight-widget: no LED colour, leaving the Nook's warm light as it is")
+        return
+    end
+    local warned = false
+    local function report(sent, err, what)
+        if sent then return true end
+        if not warned then
+            warned = true
+            logger.warn("nook-frontlight-widget: could not", what .. ":",
+                err or "the Nook's warm-light service was not found")
+        end
+        return false
+    end
+    local function sync(value)
+        value = value or nookWarmthValue()
+        if not value then return end
+        local sent, err = withJni(android, function(env, context)
+            return sendToNookLight(env, context, "action_set_color_temperature", "extra_color_temperature", value)
+        end)
+        report(sent, err, "set the Nook's warm light")
+    end
+
+    -- Manual first: in Auto the service would also store the value in its day schedule.
+    local sent, err = withJni(android, function(env, context)
+        return sendToNookLight(env, context, "action_set_ctm_mode", "extra_ctm_mode", 0)
+    end)
+    if not report(sent, err, "switch the Nook's warm light to Manual") then return end
+    sync(initial)
+    logger.info("nook-frontlight-widget: the Nook's warm light is set to Manual and follows KOReader's warmth")
+
+    local set_warmth = android.setScreenWarmth
+    android.setScreenWarmth = function(...)
+        set_warmth(...)
+        -- A slider drag sends many changes: tell the Nook once it has settled.
+        UIManager:unschedule(sync)
+        UIManager:scheduleIn(WARMTH_SYNC_DELAY_S, sync)
+    end
+end
+
 -- All three models: while dragging the slider, set the light at most every
 -- PAN_WRITE_INTERVAL_S; the last position is applied when the interval ends.
 local function throttleSliderPans()
@@ -275,6 +395,10 @@ local function fixNookLight()
         local fixed, err = pcall(fixNookGL4Range, android)
         if not fixed then
             logger.warn("nook-frontlight-widget: could not correct the GlowLight 4 brightness range:", err)
+        end
+        local followed, warmth_err = pcall(followWarmth, android)
+        if not followed then
+            logger.warn("nook-frontlight-widget: could not take over the Nook's warm light:", warmth_err)
         end
     end
     followLightSwitch(android)

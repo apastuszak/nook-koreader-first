@@ -3,10 +3,11 @@ The Nook's power-off timer, through the Nook Wi-Fi Helper's powerOff* methods
 (see helper/.../PowerOps.java). Mixed into NookWifi by main.lua.
 
 The firmware powers the Nook off after it has slept this long (the hidden
-system setting power_off_timeout, in milliseconds; 0 is never). Verified on
-the Nook: 2 minutes shut it down about 2 minutes after sleeping, even on USB
-power. Changing it needs "Modify system settings" for the helper, which the
-user allows on Android's own screen.
+system setting power_off_timeout, in milliseconds; 0 is never). The firmware's
+alarm cannot wake a sleeping Nook (see armPowerOffWake below and PowerRules in
+the helper), so on battery it worked only once something else woke the Nook.
+Changing it needs "Modify system settings" for the helper, which the user
+allows on Android's own screen.
 
 @module nookpower
 --]]
@@ -14,6 +15,7 @@ user allows on Android's own screen.
 local ConfirmBox = require("ui/widget/confirmbox")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
+local logger = require("logger")
 local time = require("ui/time")
 local _ = require("gettext")
 local N_ = _.ngettext
@@ -125,6 +127,34 @@ function NookWifi:setPowerOffTimeout(ms, touchmenu_instance)
     if touchmenu_instance then touchmenu_instance:updateItems() end
 end
 
+--[[
+The firmware's power-off alarm cannot wake a sleeping Nook: on battery it is
+delivered only when the Nook is next woken, usually by the user unlocking it,
+and the power-off then starts (and twice overnight stalled on the "powered off"
+screen). The firmware lets only its own apps' alarms wake the Nook, so when
+KOReader goes to the background the helper asks com.nook.partner for a wake-up
+just after the firmware's alarm is due (it does nothing unless the screen is
+off and the timer is on), and on resume the plugin replaces it. Quiet:
+failures, including an older helper without these methods, are only logged.
+--]]
+function NookWifi:armPowerOffWake()
+    local reply, err = Helper.call("powerOffWakeArm")
+    if reply and reply.ok then
+        if reply.armed then
+            logger.info("nookpower: power-off wake in", math.floor((reply.wakeInMs or 0) / 1000), "s")
+        end
+    else
+        logger.dbg("nookpower: power-off wake not set:", reply and reply.error or err)
+    end
+end
+
+function NookWifi:cancelPowerOffWake()
+    local reply, err = Helper.call("powerOffWakeCancel")
+    if not (reply and reply.ok) then
+        logger.dbg("nookpower: power-off wake not cancelled:", reply and reply.error or err)
+    end
+end
+
 function NookWifi:addPowerMenu(menu_items)
     menu_items.nookpower = {
         text_func = function()
@@ -168,8 +198,9 @@ function NookWifi:addPowerMenu(menu_items)
                 callback = function()
                     UIManager:show(InfoMessage:new{
                         text = _("The Nook powers off once it has been asleep this long, which saves battery " ..
-                            "when it is not used for a while. Turning it on again takes a long press of the " ..
-                            "power button and a full start-up."),
+                            "when it is not used for a while. It may happen a little later (usually within " ..
+                            "an hour).\n\nAfter it powers off, the screen still shows the sleep picture. " ..
+                            "To start it, hold the power button for about 4 seconds."),
                     })
                 end,
             })
