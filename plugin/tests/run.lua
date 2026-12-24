@@ -173,7 +173,7 @@ local function resetWifi()
         join_args = nil,
         -- The power-off timer (helper PowerOps): power_off_timeout in ms, whether the
         -- user allowed "Modify system settings", and how often its screen was opened.
-        power = { ms = 0, write_allowed = false, opened = 0 },
+        power = { ms = 0, write_allowed = false, opened = 0, wake_in = nil, arms = 0, cancels = 0 },
         -- openNookHome: how often the Nook home was opened; false if it is missing.
         nook_home_opened = 0, nook_home_available = true,
     }
@@ -482,6 +482,19 @@ package.preload["nookwifihelper"] = function()
                 return { ok = true, protocol = 1, timeoutMs = wifi.power.ms }
             elseif method == "powerOffOpenSettings" then
                 wifi.power.opened = wifi.power.opened + 1
+                return { ok = true, protocol = 1 }
+            elseif method == "powerOffWakeArm" then
+                -- Like PowerOps.armWake: only while the screen is off and the timer is on.
+                wifi.power.arms = wifi.power.arms + 1
+                if bt.screen_on or wifi.power.ms <= 0 then
+                    wifi.power.wake_in = nil
+                    return { ok = true, protocol = 1, armed = false }
+                end
+                wifi.power.wake_in = wifi.power.ms + 10000
+                return { ok = true, protocol = 1, armed = true, wakeInMs = wifi.power.wake_in }
+            elseif method == "powerOffWakeCancel" then
+                wifi.power.cancels = wifi.power.cancels + 1
+                wifi.power.wake_in = nil
                 return { ok = true, protocol = 1 }
             end
             return { ok = false, error = "unknown_method", protocol = 1 }
@@ -1818,6 +1831,62 @@ test("power: an older helper reports it is out of date when choosing", function(
     wifi.power_unsupported = true
     plugin:setPowerOffTimeout(86400000)
     eq(lastMessage(), "Nook Wi-Fi Helper is out of date. Update it.", "message")
+end)
+
+test("power: sleeping with the timer on sets the helper's wake, waking drops it", function()
+    wifi.power.ms = 21600000
+    local plugin = newPowerPlugin()
+    bt.screen_on = false
+    plugin:onRequestSuspend()
+    eq(wifi.power.wake_in, 21600000 + 10000, "wake set")
+    bt.screen_on = true
+    plugin:onResume()
+    eq(wifi.power.wake_in, nil, "wake after resume")
+    eq(wifi.power.cancels, 1, "cancels")
+end)
+
+test("power: sleeping while reading sets the wake and still turns Bluetooth off", function()
+    settings_store.nookbluetooth_while_reading = true
+    wifi.power.ms = 3600000
+    local plugin = newBtPlugin(true)
+    bt.screen_on = false
+    plugin:onRequestSuspend()
+    btTick(); btTick()
+    eq(wifi.power.wake_in, 3600000 + 10000, "wake set")
+    eq(bt.enabled, false, "Bluetooth off while asleep")
+end)
+
+test("power: no wake with the timer off, or when another app opens", function()
+    local plugin = newPowerPlugin()
+    bt.screen_on = false
+    plugin:onRequestSuspend()
+    eq(wifi.power.arms, 1, "asked")
+    eq(wifi.power.wake_in, nil, "timer off")
+    wifi.power.ms = 3600000
+    bt.screen_on = true
+    plugin:onRequestSuspend()
+    eq(wifi.power.wake_in, nil, "screen on")
+end)
+
+test("power: an older helper without the wake is ignored quietly", function()
+    wifi.power.ms = 3600000
+    local plugin = newPowerPlugin()
+    wifi.power_unsupported = true
+    local before = #shown
+    bt.screen_on = false
+    plugin:onRequestSuspend()
+    bt.screen_on = true
+    plugin:onResume()
+    eq(#shown, before, "messages shown")
+end)
+
+test("power: without the helper, sleep and wake show nothing", function()
+    helper_missing = true
+    local plugin = newPowerPlugin()
+    local before = #shown
+    plugin:onRequestSuspend()
+    plugin:onResume()
+    eq(#shown, before, "messages shown")
 end)
 
 -- Nook home -----------------------------------------------------------------

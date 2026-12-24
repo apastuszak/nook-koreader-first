@@ -36,8 +36,8 @@ import java.util.Set;
  * btPaired, btDevice(arg address), btScan, btScanStop, btScanResults,
  * btPair(arg address), btForget(arg address), btOpenSettings. See BluetoothOps.
  *
- * Power-off timer: powerOffGet, powerOffSet(arg milliseconds), powerOffOpenSettings.
- * See PowerOps.
+ * Power-off timer: powerOffGet, powerOffSet(arg milliseconds), powerOffOpenSettings,
+ * powerOffWakeArm, powerOffWakeCancel. See PowerOps.
  *
  * openNookHome: opens the stock Nook home screen.
  */
@@ -143,6 +143,10 @@ public class HelperProvider extends ContentProvider {
                 return power.set(arg);
             case "powerOffOpenSettings":
                 return power.openSettings();
+            case "powerOffWakeArm":
+                return power.armWake();
+            case "powerOffWakeCancel":
+                return power.cancelWake();
             case "openNookHome":
                 return openNookHome();
             default:

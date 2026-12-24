@@ -146,6 +146,8 @@ KOReader has its own frontlight controls, with brightness and warmth sliders. Op
 
 Holding the Nook's **Home** button also turns the light off and on. If you turned it off that way, raising the brightness in KOReader turns it back on.
 
+On a GlowLight 4, KOReader is in charge of the warmth: each time it starts, it sets the Nook's own warm light to **Manual**, so the Nook's "color shift throughout the day" no longer changes the warmth while you read. To have the warmth change with the time of day, use KOReader's own **Auto warmth and night mode** instead (Settings → Screen).
+
 Without KOReader-first Nook's setup, KOReader only offers Android's small light dialog, shown here for comparison:
 
 ![Android's light dialog, which KOReader's controls replace](images/frontlight-android.png)
@@ -203,6 +205,10 @@ Choose how long the Nook may sleep before it powers off: **Never** (the Nook's n
 ![The choices](images/power-off-choices.png)
 
 The first time you choose a value, the Nook asks you to allow **Nook Wi-Fi Helper** to "modify system settings" and opens Android's screen for it. Turn the switch on, go back to KOReader, and choose again.
+
+When the Nook switches itself off, **the screen keeps showing the sleep picture**, so it still looks asleep. To start it, hold the power button for about 4 seconds.
+
+The time counts from when the Nook went to sleep while KOReader was open, and the Nook may switch off a little after it (usually within an hour). If it went to sleep in another app, it switches off the next time you wake it.
 
 For how long the screen stays on before the Nook sleeps, use KOReader's own **Settings**, **Screen**, **Screen timeout**.
 

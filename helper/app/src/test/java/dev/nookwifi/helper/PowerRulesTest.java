@@ -37,4 +37,22 @@ public class PowerRulesTest {
         assertEquals(-1, PowerRules.parseAllowed("4294967296")); // 2^32, wraps to 0 as an int
         assertEquals(-1, PowerRules.parseAllowed("4298567296")); // 2^32 + 1 hour
     }
+
+    @Test
+    public void wakeDelayIsJustAfterTheFirmwaresAlarm() {
+        assertEquals(120_000 + PowerRules.WAKE_MARGIN_MS, PowerRules.wakeDelay(120_000));
+        assertEquals(21_600_000 + PowerRules.WAKE_MARGIN_MS, PowerRules.wakeDelay(21_600_000));
+        for (int ms : PowerRules.ALLOWED_MS) {
+            if (ms > 0) {
+                assertEquals(ms + PowerRules.WAKE_MARGIN_MS, PowerRules.wakeDelay(ms));
+            }
+        }
+    }
+
+    @Test
+    public void noWakeWhenTheTimerIsOffOrTooLong() {
+        assertEquals(-1, PowerRules.wakeDelay(0));
+        assertEquals(-1, PowerRules.wakeDelay(-5));
+        assertEquals(-1, PowerRules.wakeDelay(Integer.MAX_VALUE)); // would overflow
+    }
 }

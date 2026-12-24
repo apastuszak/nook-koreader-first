@@ -127,7 +127,15 @@ end
 local bluetoothOnResume = NookWifi.onResume
 function NookWifi:onResume()
     Idle.reset()
+    self:cancelPowerOffWake()
     bluetoothOnResume(self)
+end
+
+-- Sleep (or another app opening): the power-off wake, then Bluetooth's own handling.
+local bluetoothOnRequestSuspend = NookWifi.onRequestSuspend
+function NookWifi:onRequestSuspend()
+    self:armPowerOffWake()
+    bluetoothOnRequestSuspend(self)
 end
 
 local function idleText(minutes)

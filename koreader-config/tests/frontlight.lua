@@ -20,8 +20,13 @@ The FrontLightWidget stand-in follows KOReader's (b44e9b7, unchanged in
 98d22cc): every pan or tap event calls setFrontLightIntensity, which sets the
 light through PowerD:setIntensity. A fake clock drives UIManager:scheduleIn.
 
+The Nook's own warm-light service is modelled from ADB checks on a GlowLight 4
+(2026-12-23): its Auto mode changes the LED's colour at its own times and on
+wake-up, Manual re-applies its stored value, and KOReader's driver writes the
+colour directly.
+
 A fake JNIEnv models the raw JNI calls the patch makes to read and write
-front_light_mode; each can be made to throw, and the tests fail on any JNI call
+front_light_mode and to start the warm-light service; each can be made to throw, and the tests fail on any JNI call
 not allowed while an exception is pending.
 
 Usage: luajit koreader-config/tests/frontlight.lua   (from the repo root; `make check` runs it)
@@ -30,6 +35,7 @@ Usage: luajit koreader-config/tests/frontlight.lua   (from the repo root; `make 
 -- luacheck: globals io
 local PATCH = os.getenv("FRONTLIGHT_PATCH") or "koreader-config/patches/2-nook-frontlight-widget.lua"
 local LED_MAX_FILE = "/sys/class/backlight/lm3630a_led/max_brightness"
+local LED_COLOR_FILE = "/sys/class/backlight/lm3630a_led/color"
 
 local nook        -- the simulated device
 local logs        -- logger lines
@@ -52,6 +58,16 @@ local function newNook(o)
         switch_calls = 0,
         mode = o.mode or 1,                    -- front_light_mode
         remembered = nil,                      -- the level hold-Home restores
+        -- Warm light: the LED's colour (0..10; 0 warmest) and the Nook's own service.
+        warmth_device = o.warmth_device ~= false,
+        color = o.color == nil and 1 or o.color,   -- false: no colour node
+        ctm_mode = o.ctm_mode or 1,            -- the service's mode: 0 Manual, 1 Auto
+        manual = o.manual or 88,               -- its Manual value, 0..100
+        auto_value = o.auto_value or 88,       -- what Auto would set now, 0..100
+        service_missing = o.service_missing,
+        service_calls = {},
+        warmth_writes = 0,
+        throw_at_load = o.throw_at_load,
     }
 end
 
@@ -74,6 +90,38 @@ local function sleepAndWake()
     nook.led = 0
     if nook.mode == 1 and nook.setting <= (nook.led_max or 100) then nook.led = nook.setting end
 end
+
+-- The Nook's warm-light service (com.nook.partner/.service.GlowLightService),
+-- as measured over ADB on a GlowLight 4 (2026-12-23): the LED gets value / 10,
+-- rounded down; a mode change re-applies that mode's value; Auto's sunrise and
+-- sunset steps and every wake-up set the LED from the service's own value.
+local function serviceApply()
+    if nook.ctm_mode == 0 then nook.color = math.floor(nook.manual / 10)
+    elseif nook.ctm_mode == 1 then nook.color = math.floor(nook.auto_value / 10) end
+end
+local function startNookService(intent)
+    if nook.service_missing or not intent.component or intent.component.pkg ~= "com.nook.partner"
+            or intent.component.cls ~= "com.nook.partner.service.GlowLightService" then
+        return nil
+    end
+    table.insert(nook.service_calls, { action = intent.action, extras = intent.extras })
+    if intent.action == "action_set_ctm_mode" then
+        nook.ctm_mode = intent.extras.extra_ctm_mode
+        serviceApply()
+    elseif intent.action == "action_set_color_temperature" then
+        local value = intent.extras.extra_color_temperature
+        if nook.ctm_mode == 0 then nook.manual = value else nook.auto_value = value end
+        nook.color = math.floor(value / 10)
+    else
+        error("unexpected service action " .. tostring(intent.action))
+    end
+    return { kind = "component" }
+end
+local function autoStep(value)          -- Auto's sunrise or sunset alarm
+    nook.auto_value = value
+    if nook.ctm_mode == 1 then serviceApply() end
+end
+local function wakeReapply() serviceApply() end
 
 local function holdHome()
     if nook.mode == 1 then
@@ -101,20 +149,48 @@ env[0] = {
     ExceptionClear = function() enter("ExceptionClear") pending = nil end,
     DeleteLocalRef = function() enter("DeleteLocalRef") end,
     GetObjectClass = function() if enter("GetObjectClass") then return nil end return { name = "context" } end,
-    GetMethodID = function(_, _, name)
+    GetMethodID = function(_, cls, name, sig)
         if enter("GetMethodID") then return nil end
-        assert(name == "getContentResolver", "method " .. name)
+        local known = {
+            getContentResolver = "()Landroid/content/ContentResolver;",
+            setComponent = "(Landroid/content/ComponentName;)Landroid/content/Intent;",
+            putExtra = "(Ljava/lang/String;I)Landroid/content/Intent;",
+            startService = "(Landroid/content/Intent;)Landroid/content/ComponentName;",
+        }
+        if name == "<init>" then
+            assert(cls.name == "android/content/Intent" and sig == "(Ljava/lang/String;)V"
+                or cls.name == "android/content/ComponentName" and sig == "(Ljava/lang/String;Ljava/lang/String;)V",
+                "constructor " .. tostring(cls.name) .. sig)
+        else
+            assert(known[name] == sig, "method " .. name .. sig)
+        end
         return { name = name }
     end,
-    CallObjectMethod = function() if enter("CallObjectMethod") then return nil end return { name = "resolver" } end,
+    CallObjectMethod = function(_, obj, mid, a, b)
+        if enter("CallObjectMethod") then return nil end
+        if mid.name == "getContentResolver" then return { name = "resolver" } end
+        if mid.name == "setComponent" then obj.component = a return obj end
+        if mid.name == "putExtra" then
+            assert(type(b) == "cdata", "putExtra value must be cast to an int")
+            obj.extras[a.str] = tonumber(b)
+            return obj
+        end
+        if mid.name == "startService" then return startNookService(a) end
+        error("CallObjectMethod " .. tostring(mid.name))
+    end,
     FindClass = function(_, name)
         if enter("FindClass") then return nil end
-        assert(name == "android/provider/Settings$System", "class " .. name)
+        assert(name == "android/provider/Settings$System" or name == "android/content/Intent"
+            or name == "android/content/ComponentName", "class " .. name)
         return { name = name }
+    end,
+    NewObject = function(_, cls, _, a, b)
+        if enter("NewObject") then return nil end
+        if cls.name == "android/content/Intent" then return { action = a.str, extras = {} } end
+        return { pkg = a.str, cls = b.str }
     end,
     NewStringUTF = function(_, text)
         if enter("NewStringUTF") then return nil end
-        assert(text == "front_light_mode", "key " .. text)
         return { str = text }
     end,
     GetStaticMethodID = function(_, _, name)
@@ -152,6 +228,12 @@ local function buildAndroid()
         return nook.android_min
     end
     android.getScreenMaxBrightness = function() return nook.android_max end
+    android.isWarmthDevice = function() return nook.warmth_device end
+    -- TolinoRootController writes the LED's colour directly (KOReader 10 = raw 0).
+    android.setScreenWarmth = function(w)
+        nook.warmth_writes = nook.warmth_writes + 1
+        nook.color = 10 - w
+    end
     android.getScreenBrightness = function() return nook.setting end
     android.setScreenBrightness = function(v)
         assert(v == math.floor(v), "non-integer brightness " .. tostring(v))
@@ -284,7 +366,7 @@ local function load(o)
     nook.getter_fails = getter_fails
     nook.writes = {}
     nook.switch_calls = 0
-    throw_at, pending, violations = nil, nil, {}
+    throw_at, pending, violations = nook.throw_at_load, nil, {}
 
     package.loaded["device"] = Device
     package.loaded["android"] = nook.android and android or nil
@@ -295,6 +377,9 @@ local function load(o)
         show = function(_, w) table.insert(shown, w) end,
         scheduleIn = function(_, sec, fn, ...)
             table.insert(tasks, { at = clock + fake_time.s(sec), fn = fn, args = { ... } })
+        end,
+        unschedule = function(_, fn)
+            for i = #tasks, 1, -1 do if tasks[i].fn == fn then table.remove(tasks, i) end end
         end,
         isWidgetShown = function(_, w) return w.shown end,
     }
@@ -310,10 +395,15 @@ local function load(o)
             local value = nook.led_max
             return { read = function() return value end, close = function() end }
         end
+        if path == LED_COLOR_FILE then
+            if not nook.color then return nil, "No such file or directory" end
+            local value = nook.color
+            return { read = function() return value end, close = function() end }
+        end
         return real_open(path, mode)
     end
     local ok, err = pcall(dofile, PATCH)
-    io.open = real_open
+    throw_at = nil
     assert(ok, "patch raised: " .. tostring(err))
     return Device.powerd
 end
@@ -636,6 +726,113 @@ test("not Android: the patch does nothing", function()
     load{ android = false }
     eq(Device.showLightDialog, nil, "dialog not replaced")
 end)
+
+-- Warm light (GlowLight 4 and 4e).
+local function actions()
+    local list = {}
+    for _, call in ipairs(nook.service_calls) do table.insert(list, call.action) end
+    return table.concat(list, ",")
+end
+
+test("the stand-in reproduces the warmth bug without the fix", function()
+    load{ model = "bnrv1300", color = 1 }          -- 4 Plus: not taken over
+    eq(#nook.service_calls, 0, "service calls")
+    autoStep(100)                                  -- Auto's sunrise step
+    eq(nook.color, 10, "Auto turned the warm light off")
+end)
+
+test("GlowLight 4: the Nook's warm light is set to Manual at KOReader's warmth", function()
+    load{ color = 3, manual = 88 }
+    eq(actions(), "action_set_ctm_mode,action_set_color_temperature", "Manual first, then the value")
+    eq(nook.service_calls[1].extras.extra_ctm_mode, 0, "Manual")
+    eq(nook.ctm_mode, 0, "mode")
+    eq(nook.manual, 30, "the Nook's manual value")
+    eq(nook.color, 3, "LED at KOReader's warmth")
+    assert(anyLog("^info .*set to Manual and follows KOReader"), "logged")
+end)
+
+test("GlowLight 4: Auto's steps and wake-up no longer change the warmth", function()
+    load{ color = 1 }
+    autoStep(100)
+    eq(nook.color, 1, "sunrise step ignored in Manual")
+    wakeReapply()
+    eq(nook.color, 1, "wake-up re-applies KOReader's warmth")
+end)
+
+test("GlowLight 4: a warmth change reaches the Nook a second later", function()
+    load{ color = 1 }
+    local calls = #nook.service_calls
+    android.setScreenWarmth(4)
+    eq(nook.color, 6, "KOReader's driver wrote the LED")
+    eq(#nook.service_calls, calls, "not yet")
+    advance(1)
+    eq(#nook.service_calls, calls + 1, "sent once")
+    eq(nook.manual, 60, "the Nook's manual value")
+    wakeReapply()
+    eq(nook.color, 6, "wake-up keeps KOReader's warmth")
+end)
+
+test("GlowLight 4: a warmth drag is sent once, with the last value", function()
+    load{ color = 1 }
+    local calls = #nook.service_calls
+    for w = 9, 2, -1 do
+        android.setScreenWarmth(w)
+        advance(0.1)
+    end
+    advance(1)
+    eq(#nook.service_calls, calls + 1, "one service call")
+    eq(nook.manual, 80, "last value")
+    eq(nook.warmth_writes, 8, "every step still reached the LED")
+end)
+
+test("GlowLight 4: no warm-light service: warned once, warmth left alone", function()
+    load{ service_missing = true, color = 2 }
+    eq(nook.ctm_mode, 1, "mode unchanged")
+    assert(anyLog("^warn .*switch the Nook's warm light to Manual: the Nook's warm%-light service was not found"),
+        "warned")
+    android.setScreenWarmth(5)
+    advance(2)
+    eq(#tasks, 0, "nothing scheduled")
+    eq(nook.color, 5, "KOReader's warmth still works")
+end)
+
+test("GlowLight 4: no LED colour node: warned, nothing sent", function()
+    load{ color = false }
+    eq(#nook.service_calls, 0, "service calls")
+    assert(anyLog("^warn .*no LED colour"), "warned")
+    dialogReplaced()
+end)
+
+test("GlowLight 4 without warmth in KOReader: the Nook's warm light is left alone", function()
+    load{ warmth_device = false }
+    eq(#nook.service_calls, 0, "service calls")
+    eq(nook.ctm_mode, 1, "mode")
+end)
+
+test("GlowLight 4e is taken over too", function()
+    load{ model = "BNRV1000", color = 4 }
+    eq(nook.ctm_mode, 0, "mode")
+    eq(nook.manual, 40, "manual value")
+end)
+
+test("other Android readers: the warm light is left alone", function()
+    load{ manufacturer = "rakuten", model = "bnrv1100" }
+    eq(#nook.service_calls, 0, "service calls")
+end)
+
+for _, step in ipairs{ "FindClass", "GetMethodID", "NewStringUTF", "NewObject", "CallObjectMethod",
+        "GetObjectClass" } do
+    test("warm light: JNI failure at " .. step .. " is cleared and logged", function()
+        load{ throw_at_load = step, color = 2 }
+        eq(pending, nil, "exception left pending")
+        eq(#violations, 0, "JNI calls while an exception was pending: " .. table.concat(violations, ","))
+        eq(nook.ctm_mode, 1, "mode unchanged")
+        assert(anyLog("^warn .*could not switch the Nook's warm light to Manual"), "warned")
+        android.setScreenWarmth(5)
+        eq(#tasks, 0, "warmth not followed")
+        dialogReplaced()
+    end)
+end
 
 print(string.format("\n%d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)
